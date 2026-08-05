@@ -96,29 +96,42 @@ func ApplyFilter(f *ber.Packet, entry *ldap.Entry) (bool, *ldap.Error) {
 		if !ok {
 			return false, &ldap.Error{ResultCode: ldap.LDAPResultProtocolError, Err: ErrorInvalidFilter}
 		}
+		var attr *ldap.EntryAttribute
 		for _, a := range entry.Attributes {
 			if strings.EqualFold(a.Name, attribute) {
-				for _, v := range a.Values {
-					vLower := strings.ToLower(v)
-					matched := true
-					for _, search := range f.Children[1].Children {
-						valueBytes := search.Data.Bytes()
-						valueLower := strings.ToLower(string(valueBytes))
-						switch search.Tag {
-						case ldap.FilterSubstringsInitial:
-							matched = matched && strings.HasPrefix(vLower, valueLower)
-						case ldap.FilterSubstringsAny:
-							matched = matched && strings.Contains(vLower, valueLower)
-						case ldap.FilterSubstringsFinal:
-							matched = matched && strings.HasSuffix(vLower, valueLower)
-						default:
-							matched = false
-						}
-					}
-					if matched {
-						return true, nil
-					}
+				attr = a
+
+				break
+			}
+		}
+		if attr == nil {
+			break
+		}
+
+	matchFail:
+		for _, v := range attr.Values { // Check each value to see if it matches. Used for memberOf searches
+			value := strings.ToLower(v)
+			matched := false
+
+			for _, s := range f.Children[1].Children { // Check each part of the filter ('beg' and 'end' in 'beg*end'). This can't end early because if we are checking group membership the group may not be the first listed group
+				search := strings.ToLower(s.Data.String())
+
+				switch s.Tag {
+				case ldap.FilterSubstringsInitial:
+					matched = strings.HasPrefix(value, search)
+				case ldap.FilterSubstringsAny:
+					matched = strings.Contains(value, search)
+				case ldap.FilterSubstringsFinal:
+					matched = strings.HasSuffix(value, search)
 				}
+				if !matched {
+					matched = false
+					continue matchFail // This section of the filter failed (eg 'beg' in 'beg*end' doesn't match the value) that means we need to skip the current value we are checking
+				}
+			}
+
+			if matched {
+				return true, nil
 			}
 		}
 
