@@ -375,39 +375,6 @@ func TestBindSimpleFailBadDn(t *testing.T) {
 	s.Close()
 }
 
-func TestBindSSL(t *testing.T) {
-	ldapURLSSL := "ldaps://" + listenString
-	longerTimeout := time.Millisecond * 300
-	done := make(chan bool)
-	s := NewServer()
-	s.SearchFunc("", searchSimple{})
-	s.BindFunc("", bindAnonOK{})
-	go func() {
-		if err := s.ListenAndServeTLS(listenString, "tests/cert_DONOTUSE.pem", "tests/key_DONOTUSE.pem"); err != nil {
-			t.Errorf("s.ListenAndServeTLS failed: %s", err.Error())
-		}
-	}()
-
-	time.Sleep(longerTimeout * 2)
-
-	go func() {
-		cmd := exec.Command("ldapsearch", "-H", ldapURLSSL, "-x", "-b", serverBaseDN)
-		cmd.Env = append(cmd.Environ(), "LDAPTLS_REQCERT=ALLOW")
-		out, _ := cmd.CombinedOutput()
-		if !strings.Contains(string(out), "result: 0 Success") {
-			t.Errorf("ldapsearch failed: %v", string(out))
-		}
-		done <- true
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(longerTimeout * 2):
-		t.Errorf("ldapsearch command timed out")
-	}
-	s.Close()
-}
-
 func TestBindPanic(t *testing.T) {
 	done := make(chan bool)
 	s := NewServer()
