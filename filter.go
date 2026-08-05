@@ -3,93 +3,98 @@ package ldaps
 import (
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 
 	ber "github.com/go-asn1-ber/asn1-ber"
 	"github.com/go-ldap/ldap/v3"
 )
 
-func ApplyFilter(f *ber.Packet, entry *ldap.Entry) (bool, uint16) {
-	switch ldap.FilterMap[uint64(f.Tag)] {
-	default:
-		log.Printf("Unknown LDAP filter code: %d", f.Tag)
+var ErrorInvalidFilter = errors.New("invalid filter")
 
-		return false, ldap.LDAPResultOperationsError
-	case "Equality Match":
+func ApplyFilter(f *ber.Packet, entry *ldap.Entry) (bool, *ldap.Error) {
+	// Note: ldap.LDAPResultProtocolError is used for invalid queries. eg equals only having one attribute
+	// ldap.LDAPResultFilterError is used for not implemented or attributes that don't exist
+	// see https://datatracker.ietf.org/doc/html/rfc4511#section-4.5.1.7 for more information
+	switch f.Tag {
+	default:
+
+		return false, &ldap.Error{ResultCode: ldap.LDAPResultFilterError, Err: fmt.Errorf("unknown LDAP filter code: %d", f.Tag)}
+	case ldap.FilterEqualityMatch:
 		if len(f.Children) != 2 {
-			return false, ldap.LDAPResultOperationsError
+			return false, &ldap.Error{ResultCode: ldap.LDAPResultProtocolError, Err: ErrorInvalidFilter}
 		}
 
 		attribute, ok := f.Children[0].Value.(string)
 		if !ok {
-			return false, ldap.LDAPResultOperationsError
+			return false, &ldap.Error{ResultCode: ldap.LDAPResultProtocolError, Err: ErrorInvalidFilter}
 		}
 
 		value, ok := f.Children[1].Value.(string)
 		if !ok {
-			return false, ldap.LDAPResultOperationsError
+			return false, &ldap.Error{ResultCode: ldap.LDAPResultProtocolError, Err: ErrorInvalidFilter}
 		}
 
 		for _, a := range entry.Attributes {
 			if strings.EqualFold(a.Name, attribute) {
 				for _, v := range a.Values {
 					if strings.EqualFold(v, value) {
-						return true, ldap.LDAPResultSuccess
+						return true, nil
 					}
 				}
 			}
 		}
-	case "Present":
+
+	case ldap.FilterPresent:
 		for _, a := range entry.Attributes {
 			if strings.EqualFold(a.Name, f.Data.String()) {
-				return true, ldap.LDAPResultSuccess
+				return true, nil
 			}
 		}
-	case "And":
+
+	case ldap.FilterAnd:
 		for _, child := range f.Children {
 			ok, exitCode := ApplyFilter(child, entry)
-			if exitCode != ldap.LDAPResultSuccess {
+			if exitCode != nil || !ok {
 				return false, exitCode
 			}
-			if !ok {
-				return false, ldap.LDAPResultSuccess
-			}
 		}
 
-		return true, ldap.LDAPResultSuccess
+		return true, nil
 
-	case "Or":
-		anyOk := false
+	case ldap.FilterOr:
+		matched := false
 		for _, child := range f.Children {
 			ok, exitCode := ApplyFilter(child, entry)
-			if exitCode != ldap.LDAPResultSuccess {
+			if exitCode != nil {
 				return false, exitCode
 			} else if ok {
-				anyOk = true
+				matched = true
+
+				break
 			}
 		}
-		if anyOk {
-			return true, ldap.LDAPResultSuccess
+		if matched {
+			return true, nil
 		}
 
-	case "Not":
+	case ldap.FilterNot:
 		if len(f.Children) != 1 {
-			return false, ldap.LDAPResultOperationsError
+			return false, &ldap.Error{ResultCode: ldap.LDAPResultProtocolError, Err: ErrorInvalidFilter}
 		}
 		ok, exitCode := ApplyFilter(f.Children[0], entry)
-		if exitCode != ldap.LDAPResultSuccess {
+		if exitCode != nil {
 			return false, exitCode
 		} else if !ok {
-			return true, ldap.LDAPResultSuccess
+			return true, nil
 		}
-	case "Substrings":
+
+	case ldap.FilterSubstrings:
 		if len(f.Children) != 2 {
-			return false, ldap.LDAPResultInvalidAttributeSyntax
+			return false, &ldap.Error{ResultCode: ldap.LDAPResultProtocolError, Err: ErrorInvalidFilter}
 		}
 		attribute, ok := f.Children[0].Value.(string)
 		if !ok {
-			return false, ldap.LDAPResultOperationsError
+			return false, &ldap.Error{ResultCode: ldap.LDAPResultProtocolError, Err: ErrorInvalidFilter}
 		}
 		for _, a := range entry.Attributes {
 			if strings.EqualFold(a.Name, attribute) {
@@ -111,34 +116,26 @@ func ApplyFilter(f *ber.Packet, entry *ldap.Entry) (bool, uint16) {
 						}
 					}
 					if matched {
-						return true, ldap.LDAPResultSuccess
+						return true, nil
 					}
 				}
 			}
 		}
 
-	case "FilterGreaterOrEqual": // TODO
-		log.Println("FilterGreaterOrEqual not implemented")
+	case ldap.FilterGreaterOrEqual: // TODO
+		return false, &ldap.Error{ResultCode: ldap.LDAPResultFilterError, Err: fmt.Errorf("filter %s not implemented", ldap.FilterMap[uint64(f.Tag)])}
 
-		return false, ldap.LDAPResultOperationsError
+	case ldap.FilterLessOrEqual: // TODO
+		return false, &ldap.Error{ResultCode: ldap.LDAPResultFilterError, Err: fmt.Errorf("filter %s not implemented", ldap.FilterMap[uint64(f.Tag)])}
 
-	case "FilterLessOrEqual": // TODO
-		log.Println("FilterLessOrEqual not implemented")
+	case ldap.FilterApproxMatch: // TODO
+		return false, &ldap.Error{ResultCode: ldap.LDAPResultFilterError, Err: fmt.Errorf("filter %s not implemented", ldap.FilterMap[uint64(f.Tag)])}
 
-		return false, ldap.LDAPResultOperationsError
-
-	case "FilterApproxMatch": // TODO
-		log.Println("FilterApproxMatch not implemented")
-
-		return false, ldap.LDAPResultOperationsError
-
-	case "FilterExtensibleMatch": // TODO
-		log.Println("FilterExtensibleMatch not implemented")
-
-		return false, ldap.LDAPResultOperationsError
+	case ldap.FilterExtensibleMatch: // TODO
+		return false, &ldap.Error{ResultCode: ldap.LDAPResultFilterError, Err: fmt.Errorf("filter %s not implemented", ldap.FilterMap[uint64(f.Tag)])}
 	}
 
-	return false, ldap.LDAPResultSuccess
+	return false, nil
 }
 
 func GetFilterAttribute(filter string, attr string) (string, error) {
@@ -156,7 +153,7 @@ func parseFilterAttribute(f *ber.Packet, attr string) (string, error) {
 	switch ldap.FilterMap[uint64(f.Tag)] {
 	case "Equality Match":
 		if len(f.Children) != 2 {
-			return "", errors.New("Equality match must have only two children")
+			return "", errors.New("equality match must have only two children")
 		}
 		var (
 			attribute string
@@ -165,12 +162,12 @@ func parseFilterAttribute(f *ber.Packet, attr string) (string, error) {
 		)
 		attribute, ok = f.Children[0].Value.(string)
 		if !ok {
-			return "", fmt.Errorf("This should have been a string: %v", f.Children[0].Value)
+			return "", fmt.Errorf("this should have been a string: %v", f.Children[0].Value)
 		}
 
 		value, ok = f.Children[1].Value.(string)
 		if !ok {
-			return "", fmt.Errorf("This should have been a string: %v", f.Children[1].Value)
+			return "", fmt.Errorf("this should have been a string: %v", f.Children[1].Value)
 		}
 
 		if strings.EqualFold(attribute, attr) {
@@ -198,7 +195,7 @@ func parseFilterAttribute(f *ber.Packet, attr string) (string, error) {
 		}
 	case "Not":
 		if len(f.Children) != 1 {
-			return "", errors.New("Not filter must have only one child")
+			return "", errors.New("not filter must have only one child")
 		}
 		subType, err := parseFilterAttribute(f.Children[0], attr)
 		if err != nil {

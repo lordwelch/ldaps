@@ -2,6 +2,7 @@ package ldaps
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -13,7 +14,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +38,7 @@ type selfSignedCert struct {
 
 // mustListen returns a net.Listener listening on a random port.
 func mustListen() (ln net.Listener, actualAddr string) {
-	ln, err := net.Listen("tcp", "localhost:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
 	}
@@ -175,6 +175,7 @@ func (c *selfSignedCert) ClientTLSConfig() *tls.Config {
 	if !pool.AppendCertsFromPEM(cert) {
 		panic("failed to append certificate")
 	}
+
 	return &tls.Config{
 		RootCAs: pool,
 	}
@@ -185,6 +186,7 @@ func (c *selfSignedCert) ServerTLSConfig() *tls.Config {
 	if err != nil {
 		panic(err)
 	}
+
 	return &tls.Config{
 		ServerName:   "localhost",
 		Certificates: []tls.Certificate{cert},
@@ -192,19 +194,6 @@ func (c *selfSignedCert) ServerTLSConfig() *tls.Config {
 }
 
 func TestStartTLS(t *testing.T) {
-	if runtime.GOOS == "darwin" {
-		defer func() {
-			if t.Failed() {
-				t.Logf(`NOTE: this test won't pass with the built-in Mac ldap utilities.
-Work around this by using brew install openldap, and running the test as PATH=/usr/local/opt/openldap/bin:$PATH go test.
-
-This test uses environment variables that are respected by OpenLDAP, but the Mac utilities don't let you override
-security settings through environment variables; they expect certificates to be added to the system keychain,
-which is very heavy-handed for a test like this.
-`)
-			}
-		}()
-	}
 	cert := newSelfSignedCert()
 	defer cert.cleanup()
 
@@ -224,7 +213,7 @@ which is very heavy-handed for a test like this.
 	done := make(chan struct{})
 	go func() {
 		cmd := exec.Command("env",
-			"LDAPTLS_CACERT="+cert.CACertPath,
+			"LDAPTLS_REQCERT=ALLOW", // We don't care about testing validity we just want TLS to work
 			"ldapsearch", "-H", "ldap://"+addr, "-ZZ", "-d", "-1", "-x", "-b", "o=testers,c=test")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -248,6 +237,7 @@ which is very heavy-handed for a test like this.
 func TestBindAnonOK(t *testing.T) {
 	done := make(chan bool)
 	s := NewServer()
+	s.SearchFunc("", searchSimple{})
 	s.BindFunc("", bindAnonOK{})
 	go func() {
 		if err := s.ListenAndServe(listenString); err != nil {
@@ -256,7 +246,7 @@ func TestBindAnonOK(t *testing.T) {
 	}()
 
 	go func() {
-		cmd := exec.Command("ldapsearch", "-H", ldapURL, "-x", "-b", serverBaseDN)
+		cmd := exec.Command("ldapsearch", "-v", "-H", ldapURL, "-x", "-b", serverBaseDN)
 		out, _ := cmd.CombinedOutput()
 		if !strings.Contains(string(out), "result: 0 Success") {
 			t.Errorf("ldapsearch failed: %v", string(out))
@@ -275,6 +265,7 @@ func TestBindAnonOK(t *testing.T) {
 func TestBindAnonFail(t *testing.T) {
 	done := make(chan bool)
 	s := NewServer()
+	s.BindFunc("", bindSimple{})
 	go func() {
 		if err := s.ListenAndServe(listenString); err != nil {
 			t.Errorf("s.ListenAndServe failed: %s", err.Error())
@@ -389,6 +380,7 @@ func TestBindSSL(t *testing.T) {
 	longerTimeout := time.Millisecond * 300
 	done := make(chan bool)
 	s := NewServer()
+	s.SearchFunc("", searchSimple{})
 	s.BindFunc("", bindAnonOK{})
 	go func() {
 		if err := s.ListenAndServeTLS(listenString, "tests/cert_DONOTUSE.pem", "tests/key_DONOTUSE.pem"); err != nil {
@@ -494,52 +486,52 @@ func TestSearchStats(t *testing.T) {
 
 type bindAnonOK struct{}
 
-func (b bindAnonOK) Bind(bindDN, bindSimplePw string, conn net.Conn) (uint16, error) {
+func (b bindAnonOK) Bind(ctx context.Context, bindDN, bindSimplePw string, conn net.Conn) (*ldap.SimpleBindResult, error) {
 	if bindDN == "" && bindSimplePw == "" {
-		return ldap.LDAPResultSuccess, nil
+		return nil, nil
 	}
-	return ldap.LDAPResultInvalidCredentials, nil
+	return nil, ldap.NewError(ldap.LDAPResultInvalidCredentials, ErrorEmpty)
 }
 
 type bindSimple struct{}
 
-func (b bindSimple) Bind(bindDN, bindSimplePw string, conn net.Conn) (uint16, error) {
+func (b bindSimple) Bind(ctx context.Context, bindDN, bindSimplePw string, conn net.Conn) (*ldap.SimpleBindResult, error) {
 	if bindDN == "cn=testy,o=testers,c=test" && bindSimplePw == "iLike2test" {
-		return ldap.LDAPResultSuccess, nil
+		return nil, nil
 	}
 
-	return ldap.LDAPResultInvalidCredentials, nil
+	return nil, ldap.NewError(ldap.LDAPResultInvalidCredentials, ErrorEmpty)
 }
 
 type bindSimple2 struct{}
 
-func (b bindSimple2) Bind(bindDN, bindSimplePw string, conn net.Conn) (uint16, error) {
+func (b bindSimple2) Bind(ctx context.Context, bindDN, bindSimplePw string, conn net.Conn) (*ldap.SimpleBindResult, error) {
 	if bindDN == "cn=testy,o=testers,c=testz" && bindSimplePw == "ZLike2test" {
-		return ldap.LDAPResultSuccess, nil
+		return nil, nil
 	}
 
-	return ldap.LDAPResultInvalidCredentials, nil
+	return nil, ldap.NewError(ldap.LDAPResultInvalidCredentials, ErrorEmpty)
 }
 
 type bindPanic struct{}
 
-func (b bindPanic) Bind(bindDN, bindSimplePw string, conn net.Conn) (uint16, error) {
+func (b bindPanic) Bind(ctx context.Context, bindDN, bindSimplePw string, conn net.Conn) (*ldap.SimpleBindResult, error) {
 	panic("test panic at the disco")
 }
 
 type bindCaseInsensitive struct{}
 
-func (b bindCaseInsensitive) Bind(bindDN, bindSimplePw string, conn net.Conn) (uint16, error) {
+func (b bindCaseInsensitive) Bind(ctx context.Context, bindDN, bindSimplePw string, conn net.Conn) (*ldap.SimpleBindResult, error) {
 	if strings.ToLower(bindDN) == "cn=case,o=testers,c=test" && bindSimplePw == "iLike2test" {
-		return ldap.LDAPResultSuccess, nil
+		return nil, nil
 	}
 
-	return ldap.LDAPResultInvalidCredentials, nil
+	return nil, ldap.NewError(ldap.LDAPResultInvalidCredentials, ErrorEmpty)
 }
 
 type searchSimple struct{}
 
-func (s searchSimple) Search(boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (ServerSearchResult, error) {
+func (s searchSimple) Search(ctx context.Context, boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (*ldap.SearchResult, error) {
 	entries := []*ldap.Entry{
 		ldap.NewEntry("cn=ned,o=testers,c=test", map[string][]string{
 			"cn":            {"ned"},
@@ -569,12 +561,13 @@ func (s searchSimple) Search(boundDN string, searchReq ldap.SearchRequest, conn 
 		}),
 	}
 
-	return ServerSearchResult{entries, []string{}, []ldap.Control{}, ldap.LDAPResultSuccess}, nil
+	return &ldap.SearchResult{
+		Entries: entries, Referrals: []string{}, Controls: []ldap.Control{}}, nil
 }
 
 type searchSimple2 struct{}
 
-func (s searchSimple2) Search(boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (ServerSearchResult, error) {
+func (s searchSimple2) Search(ctx context.Context, boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (*ldap.SearchResult, error) {
 	entries := []*ldap.Entry{
 		ldap.NewEntry("cn=hamburger,o=testers,c=testz", map[string][]string{
 			"cn":            {"hamburger"},
@@ -586,18 +579,20 @@ func (s searchSimple2) Search(boundDN string, searchReq ldap.SearchRequest, conn
 		}),
 	}
 
-	return ServerSearchResult{entries, []string{}, []ldap.Control{}, ldap.LDAPResultSuccess}, nil
+	return &ldap.SearchResult{
+		Entries: entries, Referrals: []string{}, Controls: []ldap.Control{}}, nil
 }
 
 type searchPanic struct{}
 
-func (s searchPanic) Search(boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (ServerSearchResult, error) {
+func (s searchPanic) Search(ctx context.Context, boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (*ldap.SearchResult, error) {
 	panic("this is a test panic")
 }
 
 type searchControls struct{}
 
-func (s searchControls) Search(boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (ServerSearchResult, error) {
+func (s searchControls) Search(ctx context.Context, boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (*ldap.SearchResult, error) {
+	var entries []*ldap.Entry
 	if len(searchReq.Controls) == 1 && searchReq.Controls[0].GetControlType() == "1.2.3.4.5" {
 		newEntry := ldap.NewEntry("cn=hamburger,o=testers,c=testz", map[string][]string{
 			"cn":            {"hamburger"},
@@ -608,15 +603,15 @@ func (s searchControls) Search(boundDN string, searchReq ldap.SearchRequest, con
 			"objectclass":   {"posixaccount"},
 		})
 
-		return ServerSearchResult{[]*ldap.Entry{newEntry}, []string{}, []ldap.Control{}, ldap.LDAPResultSuccess}, nil
+		entries = append(entries, newEntry)
 	}
 
-	return ServerSearchResult{[]*ldap.Entry{}, []string{}, []ldap.Control{}, ldap.LDAPResultSuccess}, nil
+	return &ldap.SearchResult{Entries: entries, Referrals: []string{}, Controls: []ldap.Control{}}, nil
 }
 
 type searchCaseInsensitive struct{}
 
-func (s searchCaseInsensitive) Search(boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (ServerSearchResult, error) {
+func (s searchCaseInsensitive) Search(ctx context.Context, boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (*ldap.SearchResult, error) {
 	entries := []*ldap.Entry{
 		ldap.NewEntry("cn=CASE,o=testers,c=test", map[string][]string{
 			"cn":            {"CaSe"},
@@ -629,7 +624,7 @@ func (s searchCaseInsensitive) Search(boundDN string, searchReq ldap.SearchReque
 		}),
 	}
 
-	return ServerSearchResult{entries, []string{}, []ldap.Control{}, ldap.LDAPResultSuccess}, nil
+	return &ldap.SearchResult{Entries: entries, Referrals: []string{}, Controls: []ldap.Control{}}, nil
 }
 
 func TestRouteFunc(t *testing.T) {

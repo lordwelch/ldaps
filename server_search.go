@@ -1,6 +1,7 @@
 package ldaps
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -12,24 +13,22 @@ import (
 	"github.com/go-ldap/ldap/v3"
 )
 
-func HandleSearchRequest(req *ber.Packet, controls *[]ldap.Control, messageID uint64, boundDN string, server *Server, conn net.Conn) (resultErr error) {
+func HandleSearchRequest(ctx context.Context, req *ber.Packet, controls *[]ldap.Control, messageID uint64, boundDN string, server *Server, conn net.Conn) (resultErr error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("Recovered from panic in SearchFn: %s\n%s", r, string(debug.Stack()))
-			resultErr = ldap.NewError(ldap.LDAPResultOperationsError, fmt.Errorf("Search function panic: %s", r))
+			resultErr = ldap.NewError(ldap.LDAPResultOther, fmt.Errorf("Search function panic: %s", r))
 		}
 	}()
 
 	searchReq, err := parseSearchRequest(req, controls)
 	if err != nil {
-		log.Printf("Error parsing search request: %v", req.Children[1].Value)
 		return err
 	}
 
 	filterPacket, err := ldap.CompileFilter(searchReq.Filter)
 	if err != nil {
-		log.Printf("Error compiling filter: %v", searchReq.Filter)
-		return ldap.NewError(ldap.LDAPResultFilterError, err)
+		return ldap.NewError(ldap.LDAPResultFilterError, fmt.Errorf("failed to compile filter: %q %w", searchReq.Filter, err))
 	}
 
 	fnNames := []string{}
@@ -37,10 +36,12 @@ func HandleSearchRequest(req *ber.Packet, controls *[]ldap.Control, messageID ui
 		fnNames = append(fnNames, k)
 	}
 	fn := routeFunc(searchReq.BaseDN, fnNames)
-	searchResp, err := server.SearchFns[fn].Search(boundDN, searchReq, conn)
+	searchResp, err := server.SearchFns[fn].Search(ctx, boundDN, searchReq, conn)
 	if err != nil {
-		log.Printf("SearchFn Error %s", err.Error())
-		return ldap.NewError(searchResp.ResultCode, err)
+		return err
+	}
+	if searchResp == nil {
+		searchResp = &ldap.SearchResult{}
 	}
 
 	if server.EnforceLDAP {
@@ -59,12 +60,13 @@ func HandleSearchRequest(req *ber.Packet, controls *[]ldap.Control, messageID ui
 	for _, entry := range searchResp.Entries {
 		if server.EnforceLDAP {
 			// filter
-			keep, resultCode := ApplyFilter(filterPacket, entry)
-			if resultCode != ldap.LDAPResultSuccess {
-				log.Printf("Error Applying filter: %v", searchReq.Filter)
-				return ldap.NewError(resultCode, errors.New("ApplyFilter error"))
+			matched, err := ApplyFilter(filterPacket, entry)
+			// Per https://datatracker.ietf.org/doc/html/rfc4511#section-4.5.1.7
+			// unimplemented search tags/filters should be ignored. They should not return an error
+			if err != nil && StatusCode(err) != ldap.LDAPResultFilterError {
+				return err
 			}
-			if !keep {
+			if !matched {
 				continue
 			}
 
@@ -99,8 +101,7 @@ func HandleSearchRequest(req *ber.Packet, controls *[]ldap.Control, messageID ui
 		// respond
 		responsePacket := encodeSearchResponse(messageID, entry)
 		if err = sendPacket(conn, responsePacket); err != nil {
-			log.Printf("Error encoding response: %v", searchReq.Filter)
-			return ldap.NewError(ldap.LDAPResultOperationsError, err)
+			return ldap.NewError(ldap.LDAPResultOther, err)
 		}
 	}
 
@@ -109,39 +110,39 @@ func HandleSearchRequest(req *ber.Packet, controls *[]ldap.Control, messageID ui
 
 func parseSearchRequest(req *ber.Packet, controls *[]ldap.Control) (ldap.SearchRequest, error) {
 	if len(req.Children) != 8 {
-		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultOperationsError, errors.New("Bad search request: invalid length"))
+		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("bad search request: invalid length"))
 	}
 
 	// Parse the request
 	baseObject, ok := req.Children[0].Value.(string)
 	if !ok {
-		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("Bad search request: base object"))
+		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("bad search request: base object"))
 	}
 	s, ok := req.Children[1].Value.(int64)
 	if !ok {
-		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("Bad search request: scope"))
+		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("bad search request: scope"))
 	}
 	scope := int(s)
 	d, ok := req.Children[2].Value.(int64)
 	if !ok {
-		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("Bad search request: deref aliases"))
+		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("bad search request: deref aliases"))
 	}
 	derefAliases := int(d)
 	s, ok = req.Children[3].Value.(int64)
 	if !ok {
-		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("Bad search request: size limit"))
+		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("bad search request: size limit"))
 	}
 	sizeLimit := int(s)
 	t, ok := req.Children[4].Value.(int64)
 	if !ok {
-		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("Bad search request: time limit"))
+		return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("bad search request: time limit"))
 	}
 	timeLimit := int(t)
 	typesOnly := false
 	if req.Children[5].Value != nil {
 		typesOnly, ok = req.Children[5].Value.(bool)
 		if !ok {
-			return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("Bad search request: types only"))
+			return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, errors.New("bad search request: types only"))
 		}
 	}
 	filter, err := ldap.DecompileFilter(req.Children[6])
@@ -152,7 +153,7 @@ func parseSearchRequest(req *ber.Packet, controls *[]ldap.Control) (ldap.SearchR
 	for _, attr := range req.Children[7].Children {
 		a, ok := attr.Value.(string)
 		if !ok {
-			return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, fmt.Errorf("Bad search request: reading attribute: %v", attr.Value))
+			return ldap.SearchRequest{}, ldap.NewError(ldap.LDAPResultProtocolError, fmt.Errorf("bad search request: reading attribute: %v", attr.Value))
 		}
 		attributes = append(attributes, a)
 	}
@@ -230,18 +231,4 @@ func encodeSearchAttribute(name string, values []string) *ber.Packet {
 	packet.AppendChild(valuesPacket)
 
 	return packet
-}
-
-func encodeSearchDone(messageID uint64, LDAPResultCode uint16) *ber.Packet {
-	responsePacket := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Response")
-	responsePacket.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, messageID, "Message ID"))
-
-	donePacket := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ldap.ApplicationSearchResultDone, nil, "Search result done")
-	donePacket.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, uint64(LDAPResultCode), "resultCode: "))
-	donePacket.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "matchedDN: "))
-	donePacket.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "errorMessage: "))
-
-	responsePacket.AppendChild(donePacket)
-
-	return responsePacket
 }

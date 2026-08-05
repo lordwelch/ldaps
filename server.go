@@ -1,11 +1,14 @@
 package ldaps
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
+	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -20,43 +23,38 @@ const (
 	oidStartTLS        = "1.3.6.1.4.1.1466.20037"
 )
 
-type ExtendedRequest struct {
-	requestName  string
-	requestValue string
-}
+var (
+	ErrorEmpty          = errors.New("")
+	ErrorInternal       = errors.New("internal error")
+	ErrorNotImplemented = errors.New("not implemented")
+)
 
 type Binder interface {
-	Bind(bindDN, bindSimplePw string, conn net.Conn) (uint16, error)
+	Bind(ctx context.Context, bindDN, bindSimplePw string, conn net.Conn) (*ldap.SimpleBindResult, error)
 }
 type Searcher interface {
-	Search(boundDN string, req ldap.SearchRequest, conn net.Conn) (ServerSearchResult, error)
-}
-type Adder interface {
-	Add(boundDN string, req ldap.AddRequest, conn net.Conn) (uint16, error)
+	Search(ctx context.Context, boundDN string, req ldap.SearchRequest, conn net.Conn) (*ldap.SearchResult, error)
 }
 type Modifier interface {
-	Modify(boundDN string, req ldap.ModifyRequest, conn net.Conn) (uint16, error)
+	Modify(ctx context.Context, boundDN string, req ldap.ModifyRequest, conn net.Conn) (*ldap.ModifyResult, error)
 }
-type Deleter interface {
-	Delete(boundDN, deleteDN string, conn net.Conn) (uint16, error)
+type Adder interface {
+	Add(ctx context.Context, boundDN string, req ldap.AddRequest, conn net.Conn) error
 }
 type ModifyDNr interface {
-	ModifyDN(boundDN string, req ldap.ModifyDNRequest, conn net.Conn) (uint16, error)
+	ModifyDN(ctx context.Context, boundDN string, req ldap.ModifyDNRequest, conn net.Conn) error
+}
+type Deleter interface {
+	Delete(ctx context.Context, boundDN, deleteDN string, conn net.Conn) error
 }
 type Comparer interface {
-	Compare(boundDN string, req ldap.CompareRequest, conn net.Conn) (uint16, error)
+	Compare(ctx context.Context, boundDN string, req ldap.CompareRequest, conn net.Conn) error
 }
 type Abandoner interface {
-	Abandon(boundDN string, conn net.Conn) error
-}
-type Extender interface {
-	Extended(boundDN string, req ExtendedRequest, conn net.Conn) (uint16, error)
-}
-type Unbinder interface {
-	Unbind(boundDN string, conn net.Conn) (uint16, error)
+	Abandon(ctx context.Context, boundDN string, conn net.Conn) error
 }
 type Closer interface {
-	Close(boundDN string, conn net.Conn) error
+	Close(ctx context.Context, boundDN string, conn net.Conn)
 }
 
 type Server struct {
@@ -68,12 +66,12 @@ type Server struct {
 	ModifyDNFns map[string]ModifyDNr
 	CompareFns  map[string]Comparer
 	AbandonFns  map[string]Abandoner
-	ExtendedFns map[string]Extender
-	UnbindFns   map[string]Unbinder
 	CloseFns    map[string]Closer
-	Quit        chan bool
+	Context     context.Context
+	cancel      func()
 	EnforceLDAP bool
 	stats       *stats
+	ln          net.Listener
 
 	// If set, server will accept StartTLS.
 	TLSConfig *tls.Config
@@ -92,16 +90,13 @@ type stats struct {
 	statsMutex sync.Mutex
 }
 
-type ServerSearchResult struct {
-	Entries    []*ldap.Entry
-	Referrals  []string
-	Controls   []ldap.Control
-	ResultCode uint16
+func NewServer() *Server {
+	return NewServerContext(context.Background())
 }
 
-func NewServer() *Server {
+func NewServerContext(ctx context.Context) *Server {
 	s := new(Server)
-	s.Quit = make(chan bool)
+	s.Context, s.cancel = context.WithCancel(ctx)
 
 	d := defaultHandler{}
 	s.BindFns = make(map[string]Binder)
@@ -112,8 +107,6 @@ func NewServer() *Server {
 	s.ModifyDNFns = make(map[string]ModifyDNr)
 	s.CompareFns = make(map[string]Comparer)
 	s.AbandonFns = make(map[string]Abandoner)
-	s.ExtendedFns = make(map[string]Extender)
-	s.UnbindFns = make(map[string]Unbinder)
 	s.CloseFns = make(map[string]Closer)
 	s.BindFunc("", d)
 	s.SearchFunc("", d)
@@ -123,8 +116,6 @@ func NewServer() *Server {
 	s.ModifyDNFunc("", d)
 	s.CompareFunc("", d)
 	s.AbandonFunc("", d)
-	s.ExtendedFunc("", d)
-	s.UnbindFunc("", d)
 	s.CloseFunc("", d)
 	s.stats = nil
 
@@ -163,20 +154,8 @@ func (server *Server) AbandonFunc(baseDN string, f Abandoner) {
 	server.AbandonFns[baseDN] = f
 }
 
-func (server *Server) ExtendedFunc(baseDN string, f Extender) {
-	server.ExtendedFns[baseDN] = f
-}
-
-func (server *Server) UnbindFunc(baseDN string, f Unbinder) {
-	server.UnbindFns[baseDN] = f
-}
-
 func (server *Server) CloseFunc(baseDN string, f Closer) {
 	server.CloseFns[baseDN] = f
-}
-
-func (server *Server) QuitChannel(quit chan bool) {
-	server.Quit = quit
 }
 
 func (server *Server) ListenAndServeTLS(listenString string, certFile string, keyFile string) error {
@@ -196,11 +175,12 @@ func (server *Server) ListenAndServeTLS(listenString string, certFile string, ke
 			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
 		},
 	}
-	tlsConfig.ServerName = "localhost"
+
 	ln, err := tls.Listen("tcp", listenString, &tlsConfig)
 	if err != nil {
 		return err
 	}
+
 	return server.Serve(ln)
 }
 
@@ -217,6 +197,7 @@ func (server *Server) GetStats() Stats {
 		server.stats.statsMutex.Unlock()
 	}()
 	server.stats.statsMutex.Lock()
+
 	return server.stats.Stats
 }
 
@@ -225,10 +206,12 @@ func (server *Server) ListenAndServe(listenString string) error {
 	if err != nil {
 		return err
 	}
+
 	return server.Serve(ln)
 }
 
 func (server *Server) Serve(ln net.Listener) error {
+	server.ln = ln
 	newConn := make(chan net.Conn)
 	go func() {
 		for {
@@ -250,9 +233,9 @@ listener:
 		case c := <-newConn:
 			server.stats.countConns(1)
 			go server.handleConnection(c)
-		case <-server.Quit:
-			ln.Close()
-			close(server.Quit)
+		case <-server.Context.Done():
+			server.cancel = nil
+			server.Close()
 			break listener
 		}
 	}
@@ -262,13 +245,30 @@ listener:
 
 // Close closes the underlying net.Listener, and waits for confirmation
 func (server *Server) Close() {
-	server.Quit <- true
-	<-server.Quit
+	if server.ln != nil {
+		server.ln.Close()
+		server.ln = nil
+	}
+	if server.cancel != nil {
+		server.cancel()
+	}
 }
 
 func (server *Server) handleConnection(conn net.Conn) {
+	ctx, cancel := context.WithCancel(server.Context)
 	boundDN := "" // "" == anonymous
+	defer func() {
+		cancel()
+		panicResult := recover()
+		if panicResult != nil {
+			log.Printf("Recovered from panic in handleConnection: %s\n%s", panicResult, string(debug.Stack()))
+		}
+		for _, c := range server.CloseFns {
+			c.Close(ctx, boundDN, conn)
+		}
 
+		conn.Close()
+	}()
 handler:
 	for {
 		// read incoming LDAP packet
@@ -315,62 +315,21 @@ handler:
 			}
 		}
 
-		// log.Printf("DEBUG: handling operation: %s [%d]", ApplicationMap[req.Tag], req.Tag)
-		// ber.PrintPacket(packet) // DEBUG
-
 		// dispatch the LDAP operation
 		switch req.Tag { // ldap op code
 		default:
-			responsePacket := encodeLDAPResponse(messageID, ldap.ApplicationAddResponse, ldap.LDAPResultOperationsError, "Unsupported operation: add")
+			name, ok := ldap.ApplicationMap[uint8(req.Tag)]
+			if !ok {
+				name = "Unknown"
+			}
+			log.Printf("Unhandled operation: %s [%d]", name, req.Tag)
+			responsePacket := encodeLDAPResponse(messageID, ldap.ApplicationUnbindRequest, ldap.LDAPResultUnavailable, fmt.Sprintf("Unhandled operation: %s [%d]", name, req.Tag))
 			if err = sendPacket(conn, responsePacket); err != nil {
 				log.Printf("sendPacket error %s", err.Error())
 			}
-			application := uint8(packet.Children[1].Tag)
-			log.Printf("Unhandled operation: %s [%d]", ldap.ApplicationMap[application], req.Tag)
 
 			break handler
 
-		case ldap.ApplicationBindRequest:
-			server.stats.countBinds(1)
-			LDAPResultCode := HandleBindRequest(req, server.BindFns, conn)
-			if LDAPResultCode == ldap.LDAPResultSuccess {
-				boundDN, ok = req.Children[1].Value.(string)
-				if !ok {
-					log.Printf("Malformed Bind DN")
-
-					break handler
-				}
-			}
-			responsePacket := encodeBindResponse(messageID, LDAPResultCode)
-			if err = sendPacket(conn, responsePacket); err != nil {
-				log.Printf("sendPacket error %s", err.Error())
-
-				break handler
-			}
-		case ldap.ApplicationSearchRequest:
-			server.stats.countSearches(1)
-			if err := HandleSearchRequest(req, &controls, messageID, boundDN, server, conn); err != nil {
-				log.Printf("handleSearchRequest error %s", err.Error()) // TODO: make this more testable/better err handling - stop using log, stop using breaks?
-				e := &ldap.Error{}
-				if !errors.As(err, &e) {
-					log.Printf("unknown error during search: %s", err.Error())
-
-					break handler
-				}
-				if err = sendPacket(conn, encodeSearchDone(messageID, e.ResultCode)); err != nil {
-					log.Printf("sendPacket error: %s", err.Error())
-
-					break handler
-				}
-
-				break handler
-			} else {
-				if err = sendPacket(conn, encodeSearchDone(messageID, ldap.LDAPResultSuccess)); err != nil {
-					log.Printf("sendPacket error: %s", err.Error())
-
-					break handler
-				}
-			}
 		case ldap.ApplicationUnbindRequest:
 			server.stats.countUnbinds(1)
 
@@ -383,12 +342,12 @@ handler:
 				}
 			}
 			var ldapResultCode uint16
+			ldapResultCode = ldap.LDAPResultSuccess
 			if tlsConn == nil {
-				// Wasn't an upgrade. Pass through.
-				ldapResultCode = HandleExtendedRequest(req, boundDN, server.ExtendedFns, conn)
-			} else {
-				ldapResultCode = ldap.LDAPResultSuccess
+				// Wasn't an upgrade. We don't support other Extended requestes
+				ldapResultCode = ldap.LDAPResultUnavailable
 			}
+
 			responsePacket := encodeLDAPResponse(messageID, ldap.ApplicationExtendedResponse, ldapResultCode, ldap.LDAPResultCodeMap[ldapResultCode])
 			if err = sendPacket(conn, responsePacket); err != nil {
 				log.Printf("sendPacket error %s", err.Error())
@@ -400,60 +359,102 @@ handler:
 			}
 		case ldap.ApplicationAbandonRequest:
 			err = HandleAbandonRequest(req, boundDN, server.AbandonFns, conn)
+			// We don't need to do any extra handling here abandon does not expect a response
 			if err != nil {
 				log.Printf("Error Abandoning Request: %s", err)
 
 				break handler
 			}
 
+		case ldap.ApplicationBindRequest:
+			server.stats.countBinds(1)
+			dn, _, err := HandleBindRequest(req, server.BindFns, conn) // TODO: Handle SimpleBindResult
+			resultCode, message := StatusResult(err)
+
+			if resultCode == ldap.LDAPResultSuccess {
+				boundDN = dn
+			} else {
+				log.Printf("Error Binding: %s", err)
+			}
+
+			if err = sendPacket(conn, encodeLDAPResponse(messageID, ldap.ApplicationBindResponse, resultCode, message)); err != nil {
+				log.Printf("sendPacket error: %s", err.Error())
+				boundDN = ""
+				break handler
+			}
+		case ldap.ApplicationSearchRequest:
+			server.stats.countSearches(1)
+			err = HandleSearchRequest(req, &controls, messageID, boundDN, server, conn)
+			resultCode, message := StatusResult(err)
+			if resultCode != ldap.LDAPResultSuccess {
+				log.Printf("Error Searching: %s", err)
+			}
+
+			if err = sendPacket(conn, encodeLDAPResponse(messageID, ldap.ApplicationSearchResultDone, resultCode, message)); err != nil {
+				log.Printf("sendPacket error: %s", err.Error())
+
+				break handler
+			}
+
 		case ldap.ApplicationAddRequest:
-			LDAPResultCode := HandleAddRequest(req, boundDN, server.AddFns, conn)
-			responsePacket := encodeLDAPResponse(messageID, ldap.ApplicationAddResponse, LDAPResultCode, ldap.LDAPResultCodeMap[LDAPResultCode])
-			if err = sendPacket(conn, responsePacket); err != nil {
-				log.Printf("sendPacket error %s", err.Error())
+			err = HandleAddRequest(req, boundDN, server.AddFns, conn)
+			resultCode, message := StatusResult(err)
+
+			if err = sendPacket(conn, encodeLDAPResponse(messageID, ldap.ApplicationAddResponse, resultCode, message)); err != nil {
+				log.Printf("sendPacket error: %s", err.Error())
 
 				break handler
 			}
 		case ldap.ApplicationModifyRequest:
-			LDAPResultCode := HandleModifyRequest(req, boundDN, server.ModifyFns, conn)
-			responsePacket := encodeLDAPResponse(messageID, ldap.ApplicationModifyResponse, LDAPResultCode, ldap.LDAPResultCodeMap[LDAPResultCode])
-			if err = sendPacket(conn, responsePacket); err != nil {
-				log.Printf("sendPacket error %s", err.Error())
+			_, err = HandleModifyRequest(req, boundDN, server.ModifyFns, conn) // TODO: Handle ModifyResult
+			resultCode, message := StatusResult(err)
+
+			if resultCode != ldap.LDAPResultSuccess {
+				log.Printf("Error Modifying: %s", err)
+			}
+
+			if err = sendPacket(conn, encodeLDAPResponse(messageID, ldap.ApplicationModifyResponse, resultCode, message)); err != nil {
+				log.Printf("sendPacket error: %s", err.Error())
 
 				break handler
 			}
 		case ldap.ApplicationDelRequest:
-			LDAPResultCode := HandleDeleteRequest(req, boundDN, server.DeleteFns, conn)
-			responsePacket := encodeLDAPResponse(messageID, ldap.ApplicationDelResponse, LDAPResultCode, ldap.LDAPResultCodeMap[LDAPResultCode])
-			if err = sendPacket(conn, responsePacket); err != nil {
-				log.Printf("sendPacket error %s", err.Error())
+			err = HandleDeleteRequest(req, boundDN, server.DeleteFns, conn)
+			resultCode, message := StatusResult(err)
+
+			if resultCode != ldap.LDAPResultSuccess {
+				log.Printf("Error Deleting: %s", err)
+			}
+
+			if err = sendPacket(conn, encodeLDAPResponse(messageID, ldap.ApplicationDelResponse, resultCode, message)); err != nil {
+				log.Printf("sendPacket error: %s", err.Error())
 
 				break handler
 			}
 		case ldap.ApplicationModifyDNRequest:
-			LDAPResultCode := HandleModifyDNRequest(req, boundDN, server.ModifyDNFns, conn)
-			responsePacket := encodeLDAPResponse(messageID, ldap.ApplicationModifyDNResponse, LDAPResultCode, ldap.LDAPResultCodeMap[LDAPResultCode])
-			if err = sendPacket(conn, responsePacket); err != nil {
-				log.Printf("sendPacket error %s", err.Error())
+			err = HandleModifyDNRequest(req, boundDN, server.ModifyDNFns, conn)
+			resultCode, message := StatusResult(err)
+
+			if !(resultCode == ldap.LDAPResultSuccess || resultCode == ldap.LDAPResultCompareFalse || resultCode == ldap.LDAPResultCompareTrue) {
+				log.Printf("Error Modifying DN: %s", err)
+			}
+
+			if err = sendPacket(conn, encodeLDAPResponse(messageID, ldap.ApplicationModifyDNResponse, resultCode, message)); err != nil {
+				log.Printf("sendPacket error: %s", err.Error())
 
 				break handler
 			}
 		case ldap.ApplicationCompareRequest:
-			LDAPResultCode := HandleCompareRequest(req, boundDN, server.CompareFns, conn)
-			responsePacket := encodeLDAPResponse(messageID, ldap.ApplicationCompareResponse, LDAPResultCode, ldap.LDAPResultCodeMap[LDAPResultCode])
-			if err = sendPacket(conn, responsePacket); err != nil {
-				log.Printf("sendPacket error %s", err.Error())
+			err = HandleCompareRequest(req, boundDN, server.CompareFns, conn)
+			resultCode, message := StatusResult(err)
+
+			if err = sendPacket(conn, encodeLDAPResponse(messageID, ldap.ApplicationCompareResponse, resultCode, message)); err != nil {
+				log.Printf("sendPacket error: %s", err.Error())
 
 				break handler
 			}
 		}
 	}
-
-	for _, c := range server.CloseFns {
-		c.Close(boundDN, conn)
-	}
-
-	conn.Close()
 }
 
 func sendPacket(conn net.Conn, packet *ber.Packet) error {
@@ -490,14 +491,38 @@ func routeFunc(dn string, funcNames []string) string {
 	return bestPick
 }
 
-func encodeLDAPResponse(messageID uint64, responseType ber.Tag, LDAPResultCode uint16, message string) *ber.Packet {
+func StatusResult(err error) (uint16, string) {
+	var (
+		code    uint16 = ldap.LDAPResultSuccess
+		message string = ""
+	)
+	if err == nil {
+		return code, message
+	}
+	e := &ldap.Error{}
+	if !errors.As(err, &e) {
+		e = &ldap.Error{ResultCode: ldap.LDAPResultOther, Err: ErrorInternal}
+	}
+	code = e.ResultCode
+	if e.Err != nil {
+		message = e.Err.Error()
+	}
+	return code, message
+}
+
+func StatusCode(err error) uint16 {
+	code, _ := StatusResult(err)
+	return code
+}
+
+func encodeLDAPResponse(messageID uint64, responseType ber.Tag, LDAPResultCode uint16, errorMessage string) *ber.Packet {
 	responsePacket := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Response")
 	responsePacket.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, messageID, "Message ID"))
 
 	response := ber.Encode(ber.ClassApplication, ber.TypeConstructed, responseType, nil, ldap.ApplicationMap[uint8(responseType)])
 	response.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, uint64(LDAPResultCode), "resultCode: "))
 	response.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "matchedDN: "))
-	response.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, message, "errorMessage: "))
+	response.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, errorMessage, "errorMessage: "))
 
 	responsePacket.AppendChild(response)
 
@@ -506,53 +531,39 @@ func encodeLDAPResponse(messageID uint64, responseType ber.Tag, LDAPResultCode u
 
 type defaultHandler struct{}
 
-func (h defaultHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (uint16, error) {
-	return ldap.LDAPResultInvalidCredentials, nil
+func (h defaultHandler) Bind(ctx context.Context, bindDN, bindSimplePw string, conn net.Conn) (*ldap.SimpleBindResult, error) {
+	return nil, ldap.NewError(ldap.LDAPResultUnavailable, ErrorNotImplemented)
 }
 
-func (h defaultHandler) Search(boundDN string, req ldap.SearchRequest, conn net.Conn) (ServerSearchResult, error) {
-	return ServerSearchResult{make([]*ldap.Entry, 0), []string{}, []ldap.Control{}, ldap.LDAPResultSuccess}, nil
+func (h defaultHandler) Search(ctx context.Context, boundDN string, req ldap.SearchRequest, conn net.Conn) (*ldap.SearchResult, error) {
+	return nil, ldap.NewError(ldap.LDAPResultUnavailable, ErrorNotImplemented)
 }
 
-func (h defaultHandler) Add(boundDN string, req ldap.AddRequest, conn net.Conn) (uint16, error) {
-	return ldap.LDAPResultInsufficientAccessRights, nil
+func (h defaultHandler) Modify(ctx context.Context, boundDN string, req ldap.ModifyRequest, conn net.Conn) (*ldap.ModifyResult, error) {
+	return nil, ldap.NewError(ldap.LDAPResultUnavailable, ErrorNotImplemented)
 }
 
-func (h defaultHandler) Modify(boundDN string, req ldap.ModifyRequest, conn net.Conn) (uint16, error) {
-	return ldap.LDAPResultInsufficientAccessRights, nil
+func (h defaultHandler) Add(ctx context.Context, boundDN string, req ldap.AddRequest, conn net.Conn) error {
+	return ldap.NewError(ldap.LDAPResultUnavailable, ErrorNotImplemented)
 }
 
-func (h defaultHandler) Delete(boundDN, deleteDN string, conn net.Conn) (uint16, error) {
-	return ldap.LDAPResultInsufficientAccessRights, nil
+func (h defaultHandler) Delete(ctx context.Context, boundDN, deleteDN string, conn net.Conn) error {
+	return ldap.NewError(ldap.LDAPResultUnavailable, ErrorNotImplemented)
 }
 
-func (h defaultHandler) ModifyDN(boundDN string, req ldap.ModifyDNRequest, conn net.Conn) (uint16, error) {
-	return ldap.LDAPResultInsufficientAccessRights, nil
+func (h defaultHandler) ModifyDN(ctx context.Context, boundDN string, req ldap.ModifyDNRequest, conn net.Conn) error {
+	return ldap.NewError(ldap.LDAPResultUnavailable, ErrorNotImplemented)
 }
 
-func (h defaultHandler) Compare(boundDN string, req ldap.CompareRequest, conn net.Conn) (uint16, error) {
-	return ldap.LDAPResultInsufficientAccessRights, nil
+func (h defaultHandler) Compare(ctx context.Context, boundDN string, req ldap.CompareRequest, conn net.Conn) error {
+	return ldap.NewError(ldap.LDAPResultUnavailable, ErrorNotImplemented)
 }
 
-func (h defaultHandler) Abandon(boundDN string, conn net.Conn) error {
-	return nil
+func (h defaultHandler) Abandon(ctx context.Context, boundDN string, conn net.Conn) error {
+	return ldap.NewError(ldap.LDAPResultUnavailable, ErrorNotImplemented)
 }
 
-func (h defaultHandler) Extended(boundDN string, req ExtendedRequest, conn net.Conn) (uint16, error) {
-	log.Println("Default Extended handler")
-
-	return ldap.LDAPResultProtocolError, nil
-}
-
-func (h defaultHandler) Unbind(boundDN string, conn net.Conn) (uint16, error) {
-	return ldap.LDAPResultSuccess, nil
-}
-
-func (h defaultHandler) Close(boundDN string, conn net.Conn) error {
-	conn.Close()
-
-	return nil
-}
+func (h defaultHandler) Close(ctx context.Context, boundDN string, conn net.Conn) {} // conn will be closed automatically
 
 func (stats *stats) countConns(delta int) {
 	if stats != nil {
